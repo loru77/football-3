@@ -4,12 +4,12 @@
 
 | Платформа | Скачать игру | Запуск |
 | --- | --- | --- |
-| Windows x64 | [ZIP · 252 МБ](https://github.com/loru77/football-3/releases/download/v1.3/Football3-1.3-Win64.zip) | Распакуй архив целиком. В папке Games открой папку игры и запусти Football3.exe. |
+| Windows x64 | [ZIP · 252 МБ](https://github.com/loru77/football-3/releases/download/v1.3/Football3-1.3-Win64.zip) | Распакуй архив целиком. Запусти **Games → Build → Football3.exe**. |
 | macOS 13+ с Metal | [DMG · 15,5 МБ](https://github.com/loru77/football-3/releases/download/v1.3/Football3-1.3-macOS.dmg) | Перетащи Football 3 в «Программы», извлеки образ и открой игру. Поддерживаются Apple Silicon и Intel. |
 
 ## Laron Games
 
-- На Windows можно запустить игру сразу из распакованного архива. Обновление каталога готовится к публикации.
+- **[Windows](https://github.com/loru77/laron-games/releases/tag/v1.0)**. Открой «Каталог», нажми **F5**, выбери **Football 3** и нажми «Обновить» или «Установить». Затем выбери «Играть» → «Запустить».
 - Для Mac уже доступен отдельный DMG. Обновление лаунчера 1.0.2 готовится к публикации.
 
 ## Матч с друзьями
