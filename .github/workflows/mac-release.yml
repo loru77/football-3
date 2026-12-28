@@ -1,0 +1,190 @@
+name: Football 3 · macOS release
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: Manual release stage
+        type: choice
+        required: true
+        options:
+          - baseline
+          - build
+          - preflight
+          - verify
+      game:
+        description: SHA256 of the authorized game archive
+        type: string
+      launcher:
+        description: SHA256 of the authorized launcher archive
+        type: string
+      candidate:
+        description: Tested build run for preflight
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  mac:
+    if: github.repository == 'loru77/football-3' && github.actor == 'loru77' && github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Check published launcher and embedded game
+        if: inputs.phase == 'baseline'
+        run: |
+          set -euo pipefail
+          base=https://github.com/loru77/laron-games/releases/download/v1.0.3
+          file=LaronGames-1.0.3-macOS.dmg
+          curl --proto '=https' --proto-redir '=https' -fLsS --retry 2 "$base/$file" -o "$file"
+          echo "dcdfb10c1689824576322381a39258b6771897ef6fd5e8eca4db43e1c750b46a  $file" | shasum -a 256 -c -
+          hdiutil verify -quiet "$file"
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/prev" "$file"
+          app="$RUNNER_TEMP/prev/Laron Games.app"
+          helper="$app/Contents/Helpers/Football 3.app"
+          codesign --verify --deep --strict --all-architectures "$app"
+          codesign --verify --deep --strict --all-architectures "$helper"
+          plutil -extract CFBundleShortVersionString raw -o - "$helper/Contents/Info.plist"
+          xcrun lipo -archs "$helper/Contents/MacOS/Football3"
+          shasum -a 256 "$app/Contents/Helpers/RatRace.app/Contents/Resources/RatRace.html"
+          hdiutil detach "$RUNNER_TEMP/prev"
+          echo "PASS previous Mac launcher and embedded game"
+      - name: Validate short-lived source archives in the isolated runner
+        if: inputs.phase != 'baseline'
+        env:
+          GAME: ${{ secrets.F3_TMP_GAME_R240 }}
+          LAUNCHER: ${{ secrets.F3_TMP_LAUNCH_R240 }}
+          GAME_SHA: ${{ inputs.game }}
+          LAUNCHER_SHA: ${{ inputs.launcher }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP"
+          fetch(){
+            [[ "$2" =~ ^[0-9a-f]{64}$ ]]
+            [[ "$1" == https://codeload.github.com/loru77/* ]]
+            printf 'url = "%s"\n' "$1" | curl -q --proto '=https' -fs --retry 2 --max-time 95 --config - -o "$3.tgz"
+            printf '%s  %s.tgz\n' "$2" "$3" | shasum -a 256 -c -
+            mkdir "$3"
+            tar -xzf "$3.tgz" --strip-components=1 -C "$3"
+          }
+          if [[ -n "$GAME_SHA" ]];then fetch "$GAME" "$GAME_SHA" Game;fi
+          fetch "$LAUNCHER" "$LAUNCHER_SHA" Launcher
+          echo "PASS archive digests"
+      - name: Retrieve tested disk images for staged installation
+        if: inputs.phase == 'preflight'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.candidate }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN" =~ ^[0-9]+$ ]]
+          gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n universal-release -D "$RUNNER_TEMP/candidate"
+      - name: Compile, sign locally and test the universal applications
+        if: inputs.phase != 'baseline'
+        env:
+          TARGET: ${{ inputs.phase }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p "$GITHUB_WORKSPACE/report" "$GITHUB_WORKSPACE/release"
+          report="$GITHUB_WORKSPACE/report"
+          out="$GITHUB_WORKSPACE/release"
+          # Compiler diagnostics and private paths stay on the disposable machine.
+          run_stage(){
+            local title="$1"; shift
+            echo "Starting $title"
+            if ! "$@" >"$RUNNER_TEMP/$title.log" 2>&1;then
+              python3 - "$RUNNER_TEMP/$title.log" <<'PY'
+          import sys, re, pathlib
+          for line in pathlib.Path(sys.argv[1]).read_text(errors="ignore").splitlines()[-200:]:
+              m=re.search(r'([A-Za-z0-9_.-]+\.(?:cpp|mm|c|h|sh)):(\d+)(?::(\d+))?: (?:fatal )?error: (.{1,190})',line)
+              if m:
+                  detail=re.sub(r"['\x22].*?['\x22]", "[symbol]",m[4])
+                  print(m[1],m[2],m[3],detail.split("://")[0][:120])
+              elif re.match(r"^(?:Mac .*?line \d+|curl: \(\d+\)|.*?: FAILED|Test failed: |.*?undefined symbols|Undefined symbols|ld: |.*?Failed to compile|.*?Assertion failed:|Error: |FAIL |.*? exited with code|CMake Error|.*?No such file or directory)",line):
+                  print(re.sub(r"[^a-zA-Z0-9 ._()-]", " ",line.split("://")[0])[:138])
+          PY
+              echo "Failed stage $title"
+              return 1
+            fi
+            echo "Passed $title"
+          }
+          if [[ "$TARGET" == build ]];then
+            run_stage game bash Game/Mac/Build.sh
+            cp Game/Release/Football3-2.4.0-macOS.dmg{,.sha256} "$out/"
+            cp Game/Checks/Mac-{frame,input,roster}.bin "$report/"
+            for f in Game/Checks/MacView*.png;do if [[ -f "$f" ]];then cp "$f" "$report/";fi;done
+            for f in Game/Checks/{arm64,x86_64,Gameplay,Match,Audio,Squad,InputFrames,window}.log;do
+              if [[ -f "$f" ]];then grep -E '^(PASS |FOOTBALL 3 TESTS OK|Ran [0-9]+ interaction|Randomized input soak)' "$f" | head -40 >> "$report/game.txt" || true;fi
+            done
+            cat "$report/game.txt"
+            export F3_IMAGE="$out/Football3-2.4.0-macOS.dmg"
+            run_stage launcher bash Launcher/Build/Mac.sh
+            cp Launcher/Release/LaronGames-1.1.3-macOS.dmg{,.sha256} "$out/"
+            cp Launcher/Checks/CodeHashes.txt "$report/"
+            grep '^PASS ' Launcher/Checks/launcher.log >"$report/launcher.log"
+            cat "$report/launcher.log"
+            for f in Launcher/Checks/arm64/football3-card.png Launcher/Checks/arm64/catalog.png;do if [[ -f "$f" ]];then cp "$f" "$report/";fi;done
+            (cd "$out" && shasum -a 256 -c *.sha256)
+          else
+            run_stage installation bash Launcher/Build/VerifyPublished.sh
+            grep '^PASS ' Launcher/Checks/release.log >"$report/installation.log"
+            cat "$report/installation.log"
+          fi
+      - name: Collect only release checks and screenshots
+        if: always() && inputs.phase != 'baseline'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mac-checks
+          path: report/
+          retention-days: 2
+          if-no-files-found: ignore
+      - name: Collect only tested disk images and checksums
+        if: inputs.phase == 'build'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: universal-release
+          path: |
+            release/Football3-2.4.0-macOS.dmg
+            release/Football3-2.4.0-macOS.dmg.sha256
+            release/LaronGames-1.1.3-macOS.dmg
+            release/LaronGames-1.1.3-macOS.dmg.sha256
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
+  intel:
+    if: inputs.phase == 'build'
+    needs: mac
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - name: Run both apps on Intel with Metal
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n universal-release
+          shasum -a 256 -c *.sha256
+          mkdir -p intel
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/game" Football3-2.4.0-macOS.dmg
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/shop" LaronGames-1.1.3-macOS.dmg
+          a="$RUNNER_TEMP/game/Football 3.app"
+          l="$RUNNER_TEMP/shop/Laron Games.app"
+          codesign --verify --deep --strict --all-architectures "$a"
+          codesign --verify --deep --strict --all-architectures "$l"
+          b="$l/Contents/Helpers/Football 3.app"
+          cmp "$a/Contents/MacOS/Football3" "$b/Contents/MacOS/Football3"
+          "$a/Contents/MacOS/Football3" --render-test "$PWD/intel" 4
+          "$a/Contents/MacOS/Football3" -WindowTest -NoSteam
+          "$b/Contents/MacOS/Football3" --render-test "$PWD/intel" 71
+          "$l/Contents/MacOS/LaronGames" --bundle-test "$PWD/intel"
+          hdiutil detach "$RUNNER_TEMP/shop"
+          hdiutil detach "$RUNNER_TEMP/game"
+          echo "PASS Intel game, Metal, input window and launcher"
+      - name: Save Intel test frames
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: intel-checks
+          path: intel/MacView*.png
+          retention-days: 2
+          if-no-files-found: error
