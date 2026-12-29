@@ -51,8 +51,9 @@ jobs:
       - name: Validate short-lived source archives in the isolated runner
         if: inputs.phase != 'baseline'
         env:
-          GAME: ${{ secrets.F3_TMP_GAME_R240 }}
-          LAUNCHER: ${{ secrets.F3_TMP_LAUNCH_R240 }}
+          GAME: ${{ secrets.F3_TMP_GAME_R260 }}
+          LAUNCHER: ${{ secrets.F3_TMP_LAUNCH_R260 }}
+          PHASE: ${{ inputs.phase }}
           GAME_SHA: ${{ inputs.game }}
           LAUNCHER_SHA: ${{ inputs.launcher }}
         run: |
@@ -67,9 +68,10 @@ jobs:
             mkdir "$3"
             tar -xzf "$3.tgz" --strip-components=1 -C "$3"
           }
-          if [[ -n "$GAME_SHA" ]];then fetch "$GAME" "$GAME_SHA" Game;fi
+          if [[ "$PHASE" == build ]];then fetch "$GAME" "$GAME_SHA" Game;fi
           fetch "$LAUNCHER" "$LAUNCHER_SHA" Launcher
           echo "PASS archive digests"
+          printf '%s\n' "$PHASE" "$GAME_SHA" "$LAUNCHER_SHA" > digests.txt
       - name: Retrieve tested disk images for staged installation
         if: inputs.phase == 'preflight'
         env:
@@ -89,6 +91,7 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/report" "$GITHUB_WORKSPACE/release"
           report="$GITHUB_WORKSPACE/report"
           out="$GITHUB_WORKSPACE/release"
+          cp digests.txt "$report/"
           # Compiler diagnostics and private paths stay on the disposable machine.
           run_stage(){
             local title="$1"; shift
@@ -101,7 +104,7 @@ jobs:
               if m:
                   detail=re.sub(r"['\x22].*?['\x22]", "[symbol]",m[4])
                   print(m[1],m[2],m[3],detail.split("://")[0][:120])
-              elif re.match(r"^(?:Mac .*?line \d+|curl: \(\d+\)|.*?: FAILED|Test failed: |.*?undefined symbols|Undefined symbols|ld: |.*?Failed to compile|.*?Assertion failed:|Error: |FAIL |.*? exited with code|CMake Error|.*?No such file or directory)",line):
+              elif re.match(r"^(?:PASS |Testing |Mac .*?line \d+|curl: \(\d+\)|.*?: FAILED|Test failed: |.*?undefined symbols|Undefined symbols|ld: |.*?Failed to compile|.*?Assertion failed:|Error: |FAIL |.*? exited with code|CMake Error|.*?No such file or directory)",line):
                   print(re.sub(r"[^a-zA-Z0-9 ._()-]", " ",line.split("://")[0])[:138])
           PY
               echo "Failed stage $title"
@@ -111,18 +114,22 @@ jobs:
           }
           if [[ "$TARGET" == build ]];then
             run_stage game bash Game/Mac/Build.sh
-            cp Game/Release/Football3-2.4.0-macOS.dmg{,.sha256} "$out/"
+            cp Game/Release/Football3-2.6.0-macOS.dmg{,.sha256} "$out/"
             cp Game/Checks/Mac-{frame,input,roster}.bin "$report/"
             for f in Game/Checks/MacView*.png;do if [[ -f "$f" ]];then cp "$f" "$report/";fi;done
             for f in Game/Checks/{arm64,x86_64,Gameplay,Match,Audio,Squad,InputFrames,window}.log;do
               if [[ -f "$f" ]];then grep -E '^(PASS |FOOTBALL 3 TESTS OK|Ran [0-9]+ interaction|Randomized input soak)' "$f" | head -40 >> "$report/game.txt" || true;fi
             done
+            grep -E '^PASS (universal app|five Metal stages|Intel slice|real Metal frames|mounted DMG)' "$RUNNER_TEMP/game.log" >> "$report/game.txt"
+            if [[ -e Game/Checks/headless.log ]];then echo "No system Metal device in arm64 VM" >> "$report/game.txt";fi
             cat "$report/game.txt"
-            export F3_IMAGE="$out/Football3-2.4.0-macOS.dmg"
+            export F3_IMAGE="$out/Football3-2.6.0-macOS.dmg"
             run_stage launcher bash Launcher/Build/Mac.sh
             cp Launcher/Release/LaronGames-1.1.3-macOS.dmg{,.sha256} "$out/"
             cp Launcher/Checks/CodeHashes.txt "$report/"
             grep '^PASS ' Launcher/Checks/launcher.log >"$report/launcher.log"
+            grep '^PASS ' Launcher/Checks/install.log >>"$report/launcher.log"
+            grep -E '^PASS (mounted read-only DMG|Football 3 2.6.0 identical|Metal library)' "$RUNNER_TEMP/launcher.log" >>"$report/launcher.log"
             cat "$report/launcher.log"
             for f in Launcher/Checks/arm64/football3-card.png Launcher/Checks/arm64/catalog.png;do if [[ -f "$f" ]];then cp "$f" "$report/";fi;done
             (cd "$out" && shasum -a 256 -c *.sha256)
@@ -145,8 +152,8 @@ jobs:
         with:
           name: universal-release
           path: |
-            release/Football3-2.4.0-macOS.dmg
-            release/Football3-2.4.0-macOS.dmg.sha256
+            release/Football3-2.6.0-macOS.dmg
+            release/Football3-2.6.0-macOS.dmg.sha256
             release/LaronGames-1.1.3-macOS.dmg
             release/LaronGames-1.1.3-macOS.dmg.sha256
           retention-days: 3
@@ -166,7 +173,9 @@ jobs:
           gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n universal-release
           shasum -a 256 -c *.sha256
           mkdir -p intel
-          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/game" Football3-2.4.0-macOS.dmg
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n mac-checks -D arm
+          for kind in frame input roster;do cp "arm/Mac-$kind.bin" "intel/UE-$kind.bin";done
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/game" Football3-2.6.0-macOS.dmg
           hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/shop" LaronGames-1.1.3-macOS.dmg
           a="$RUNNER_TEMP/game/Football 3.app"
           l="$RUNNER_TEMP/shop/Laron Games.app"
@@ -174,17 +183,31 @@ jobs:
           codesign --verify --deep --strict --all-architectures "$l"
           b="$l/Contents/Helpers/Football 3.app"
           cmp "$a/Contents/MacOS/Football3" "$b/Contents/MacOS/Football3"
-          "$a/Contents/MacOS/Football3" --render-test "$PWD/intel" 4
-          "$a/Contents/MacOS/Football3" -WindowTest -NoSteam
-          "$b/Contents/MacOS/Football3" --render-test "$PWD/intel" 71
+          "$a/Contents/MacOS/Football3" --self-test "$PWD/intel" >intel/tests.log 2>&1
+          grep -E '^(PASS |FOOTBALL 3 TESTS OK)' intel/tests.log >intel/results.txt
+          grep -q '^FOOTBALL 3 TESTS OK' intel/results.txt
+          for kind in frame input roster;do cmp "arm/Mac-$kind.bin" "intel/Mac-$kind.bin";done
+          if xcrun swift -e 'import Metal; import Darwin; guard let dev = MTLCreateSystemDefaultDevice() else {exit(1)};print(dev.name)';then
+            for i in 1 4 71 122 124 128 134 137 138;do
+              "$a/Contents/MacOS/Football3" --render-test "$PWD/intel" "$i"
+            done
+            SDL_AUDIODRIVER=dummy "$a/Contents/MacOS/Football3" -WindowTest -NoSteam
+            "$b/Contents/MacOS/Football3" --render-test "$PWD/intel" 123
+            echo "PASS Intel Metal frames, input window and embedded renderer" >>intel/results.txt
+          else
+            echo "No system Metal device in Intel VM" >>intel/results.txt
+          fi
+          cat intel/results.txt
           "$l/Contents/MacOS/LaronGames" --bundle-test "$PWD/intel"
           hdiutil detach "$RUNNER_TEMP/shop"
           hdiutil detach "$RUNNER_TEMP/game"
-          echo "PASS Intel game, Metal, input window and launcher"
+          echo "PASS Intel gameplay, protocol and launcher"
       - name: Save Intel test frames
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: intel-checks
-          path: intel/MacView*.png
+          path: |
+            intel/MacView*.png
+            intel/results.txt
           retention-days: 2
           if-no-files-found: error
