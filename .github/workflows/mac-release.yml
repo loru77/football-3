@@ -2,6 +2,16 @@ name: Football 3 · macOS release
 on:
   workflow_dispatch:
     inputs:
+      machine:
+        description: Standard macOS host for this run
+        type: choice
+        required: true
+        default: macos-26-intel
+        options:
+          - macos-26-intel
+          - macos-15-intel
+          - macos-26
+          - macos-15
       phase:
         description: Manual release stage
         type: choice
@@ -29,7 +39,7 @@ jobs:
     environment:
       name: football3-mac-release-261
       deployment: false
-    runs-on: macos-26
+    runs-on: ${{ inputs.machine }}
     timeout-minutes: 30
     steps:
       - name: Check published launcher and embedded game
@@ -54,8 +64,8 @@ jobs:
       - name: Validate short-lived source archives in the isolated runner
         if: inputs.phase != 'baseline'
         env:
-          GAME: ${{ secrets.F3_TMP_GAME_R261 }}
-          LAUNCHER: ${{ secrets.F3_TMP_LAUNCH_R261 }}
+          GAME: ${{ secrets.F3_TMP_GAME_I261 }}
+          LAUNCHER: ${{ secrets.F3_TMP_LAUNCH_I261 }}
           PHASE: ${{ inputs.phase }}
           GAME_SHA: ${{ inputs.game }}
           LAUNCHER_SHA: ${{ inputs.launcher }}
@@ -97,6 +107,7 @@ jobs:
           report="$GITHUB_WORKSPACE/report"
           out="$GITHUB_WORKSPACE/release"
           cp digests.txt "$report/"
+          echo "Host $(uname -m), macOS $(sw_vers -productVersion)"
           # Compiler diagnostics and private paths stay on the disposable machine.
           run_stage(){
             local title="$1"; shift
@@ -126,7 +137,8 @@ jobs:
               if [[ -f "$f" ]];then grep -E '^(PASS |FOOTBALL 3 TESTS OK|Ran [0-9]+ interaction|Randomized input soak)' "$f" | head -40 >> "$report/game.txt" || true;fi
             done
             grep -E '^PASS (universal app|five Metal stages|Intel slice|real Metal frames|mounted DMG)' "$RUNNER_TEMP/game.log" >> "$report/game.txt"
-            if [[ -e Game/Checks/headless.log ]];then echo "No system Metal device in arm64 VM" >> "$report/game.txt";fi
+            if [[ -e Game/Checks/headless.log ]];then echo "No system Metal device in $(uname -m) VM" >> "$report/game.txt";fi
+            echo "PASS primary architecture $(uname -m)" >>"$report/game.txt"
             cat "$report/game.txt"
             export F3_IMAGE="$out/Football3-2.6.1-macOS.dmg"
             run_stage launcher bash Launcher/Build/Mac.sh
@@ -136,7 +148,7 @@ jobs:
             grep '^PASS ' Launcher/Checks/install.log >>"$report/launcher.log"
             grep -E '^PASS (mounted read-only DMG|Football 3 2.6.1 identical|Metal library)' "$RUNNER_TEMP/launcher.log" >>"$report/launcher.log"
             cat "$report/launcher.log"
-            for f in Launcher/Checks/arm64/football3-card.png Launcher/Checks/arm64/catalog.png;do if [[ -f "$f" ]];then cp "$f" "$report/";fi;done
+            for f in Launcher/Checks/$(uname -m)/football3-card.png Launcher/Checks/$(uname -m)/catalog.png;do if [[ -f "$f" ]];then cp "$f" "$report/";fi;done
             (cd "$out" && shasum -a 256 -c *.sha256)
           else
             run_stage installation bash Launcher/Build/VerifyPublished.sh
@@ -164,22 +176,22 @@ jobs:
           retention-days: 3
           compression-level: 0
           if-no-files-found: error
-  intel:
+  crosscheck:
     if: inputs.phase == 'build'
     needs: mac
-    runs-on: macos-15-intel
+    runs-on: ${{ contains(inputs.machine, '-intel') && 'macos-26' || 'macos-15-intel' }}
     timeout-minutes: 10
     steps:
-      - name: Run both apps on Intel with Metal
+      - name: Run both apps on the other Mac architecture
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n universal-release
           shasum -a 256 -c *.sha256
-          mkdir -p intel
-          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n mac-checks -D arm
-          for kind in frame input roster;do cp "arm/Mac-$kind.bin" "intel/UE-$kind.bin";done
+          mkdir -p peer
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n mac-checks -D primary
+          for kind in frame input roster;do cp "primary/Mac-$kind.bin" "peer/UE-$kind.bin";done
           hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/game" Football3-2.6.1-macOS.dmg
           hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/shop" LaronGames-1.1.3-macOS.dmg
           a="$RUNNER_TEMP/game/Football 3.app"
@@ -188,31 +200,32 @@ jobs:
           codesign --verify --deep --strict --all-architectures "$l"
           b="$l/Contents/Helpers/Football 3.app"
           cmp "$a/Contents/MacOS/Football3" "$b/Contents/MacOS/Football3"
-          "$a/Contents/MacOS/Football3" --self-test "$PWD/intel" >intel/tests.log 2>&1
-          grep -E '^(PASS |FOOTBALL 3 TESTS OK)' intel/tests.log >intel/results.txt
-          grep -q '^FOOTBALL 3 TESTS OK' intel/results.txt
-          for kind in frame input roster;do cmp "arm/Mac-$kind.bin" "intel/Mac-$kind.bin";done
+          "$a/Contents/MacOS/Football3" --self-test "$PWD/peer" >peer/tests.log 2>&1
+          grep -E '^(PASS |FOOTBALL 3 TESTS OK)' peer/tests.log >peer/results.txt
+          grep -q '^FOOTBALL 3 TESTS OK' peer/results.txt
+          for kind in frame input roster;do cmp "primary/Mac-$kind.bin" "peer/Mac-$kind.bin";done
           if xcrun swift -e 'import Metal; import Darwin; guard let dev = MTLCreateSystemDefaultDevice() else {exit(1)};print(dev.name)';then
             for i in 1 4 71 122 124 128 134 137 138;do
-              "$a/Contents/MacOS/Football3" --render-test "$PWD/intel" "$i"
+              "$a/Contents/MacOS/Football3" --render-test "$PWD/peer" "$i"
             done
             SDL_AUDIODRIVER=dummy "$a/Contents/MacOS/Football3" -WindowTest -NoSteam
-            "$b/Contents/MacOS/Football3" --render-test "$PWD/intel" 123
-            echo "PASS Intel Metal frames, input window and embedded renderer" >>intel/results.txt
+            "$b/Contents/MacOS/Football3" --render-test "$PWD/peer" 123
+            echo "PASS $(uname -m) Metal frames, input window and embedded renderer" >>peer/results.txt
           else
-            echo "No system Metal device in Intel VM" >>intel/results.txt
+            echo "No system Metal device in $(uname -m) VM" >>peer/results.txt
           fi
-          cat intel/results.txt
-          "$l/Contents/MacOS/LaronGames" --bundle-test "$PWD/intel"
+          echo "PASS secondary architecture $(uname -m)" >>peer/results.txt
+          cat peer/results.txt
+          "$l/Contents/MacOS/LaronGames" --bundle-test "$PWD/peer"
           hdiutil detach "$RUNNER_TEMP/shop"
           hdiutil detach "$RUNNER_TEMP/game"
-          echo "PASS Intel gameplay, protocol and launcher"
-      - name: Save Intel test frames
+          echo "PASS $(uname -m) gameplay, protocol and launcher"
+      - name: Save second host test frames
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: intel-checks
+          name: cross-checks
           path: |
-            intel/MacView*.png
-            intel/results.txt
+            peer/MacView*.png
+            peer/results.txt
           retention-days: 2
           if-no-files-found: error
